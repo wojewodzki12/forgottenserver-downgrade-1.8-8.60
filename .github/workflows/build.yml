@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - infra/zdechlak-engine-baseline
       - fix/**
       - feat/**
     paths:
@@ -181,6 +182,7 @@ jobs:
           bash cmake/ci/run-stage.sh configure cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_NATIVE_OPTIMIZATIONS=OFF -DENABLE_SLOW_TASK_DETECTION=OFF -DUSE_MIMALLOC=OFF -DBUILD_TESTING=ON -DENABLE_TEST_LTO=OFF -DSKIP_GIT=OFF -DLUA_INCLUDE_DIR=/usr/local/include -DLUA_LIBRARY=/usr/local/lib/liblua.a "-DLUA_LIBRARIES=/usr/local/lib/liblua.a;m;dl" -DLUA_VERSION_STRING=5.5.0 -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build
+        id: compile
         run: |
           bash cmake/ci/run-stage.sh build cmake --build build --parallel "$(nproc)"
 
@@ -190,15 +192,17 @@ jobs:
           test -s build/diagnostics/tests.xml
 
       - name: Verify binary
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         run: |
           bash cmake/ci/run-stage.sh dependencies ldd build/tfs
           ! grep -q "not found" build/diagnostics/dependencies.log
           file build/tfs
 
       - name: Upload artifact binary
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: tfs-linux-${{ github.sha }}
+          name: tfs-linux-TEST-ONLY-${{ github.sha }}
           path: ${{ github.workspace }}/build/tfs
           retention-days: 14
 

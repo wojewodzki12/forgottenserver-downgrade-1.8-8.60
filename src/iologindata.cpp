@@ -18,6 +18,7 @@
 #include "logger.h"
 #include "tools.h"
 #include <fmt/format.h>
+#include <openssl/sha.h>
 
 extern Game g_game;
 extern Vocations g_vocations;
@@ -116,6 +117,71 @@ UniqueAccountIdentifierLookup lookupUniqueAccountId(Database& db, std::string_vi
 	return {UniqueAccountIdentifierLookup::Outcome::Unique, accountId};
 }
 
+constexpr std::string_view platformLoginPrefix = "#id:";
+
+struct PlatformTicket
+{
+	IOLoginData::AuthenticationResult status = IOLoginData::AuthenticationResult::Rejected;
+	uint64_t platformAccountId = 0;
+	uint32_t engineAccountId = 0;
+	std::string hash{};
+};
+
+PlatformTicket lookupPlatformTicket(Database& db, std::string_view identifier, std::string_view token)
+{
+	const auto playerId = identifier.substr(platformLoginPrefix.size());
+	const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+	const auto upper = [](char c) { return c >= 'A' && c <= 'Z'; };
+	const auto lower = [](char c) { return c >= 'a' && c <= 'z'; };
+	if (playerId.size() != 16 || token.size() != 32 ||
+	    !std::all_of(playerId.begin(), playerId.end(), [&](char c) { return digit(c) || (c >= 'A' && c <= 'F'); }) ||
+	    !std::all_of(token.begin(), token.end(), [&](char c) { return digit(c) || upper(c) || lower(c) || c == '-' || c == '_'; })) {
+		return {};
+	}
+	std::array<unsigned char, SHA256_DIGEST_LENGTH> digest;
+	if (!SHA256(reinterpret_cast<const unsigned char*>(token.data()), token.size(), digest.data())) {
+		return {IOLoginData::AuthenticationResult::DatabaseError};
+	}
+	std::string hash;
+	hash.reserve(digest.size() * 2);
+	for (const auto byte : digest) {
+		fmt::format_to(std::back_inserter(hash), "{:02x}", static_cast<unsigned>(byte));
+	}
+
+	auto result = db.storeQuery(fmt::format(
+	    "SELECT `platform_account_id`, `engine_account_id` FROM `zdechlak_platform`.`engine_login_tickets` "
+	    "WHERE `player_id` = {} AND `token_hash` = UNHEX('{}') AND `used_at` IS NULL AND `expires_at` > UTC_TIMESTAMP(6)",
+	    db.escapeString(playerId), hash));
+	if (!result) {
+		return {failedQueryAuthenticationResult(db)};
+	}
+	const auto account = result->getNumber<uint32_t>("engine_account_id");
+	if (account <= 1) {
+		return {};
+	}
+	return {IOLoginData::AuthenticationResult::Success, result->getNumber<uint64_t>("platform_account_id"), account, std::move(hash)};
+}
+
+IOLoginData::GameworldAuthenticationResult completeGameworldAuthentication(
+    Database& db, uint32_t accountId, uint32_t characterId, const PlatformTicket& ticket)
+{
+	if (!ticket.hash.empty() && characterId != 0) {
+		const bool consumed = db.executeQuery(fmt::format(
+		    "UPDATE `zdechlak_platform`.`game_tokens` AS token "
+		    "INNER JOIN `zdechlak_platform`.`engine_accounts` AS link ON link.`platform_account_id` = token.`account_id` "
+		    "SET token.`used_at` = UTC_TIMESTAMP(6) WHERE token.`account_id` = {} AND link.`engine_account_id` = {} "
+		    "AND token.`token_hash` = UNHEX('{}') AND token.`used_at` IS NULL AND token.`expires_at` > UTC_TIMESTAMP(6)",
+		    ticket.platformAccountId, accountId, ticket.hash));
+		if (!consumed) {
+			return {IOLoginData::AuthenticationResult::DatabaseError};
+		}
+		if (db.getAffectedRows() != 1) {
+			return {IOLoginData::AuthenticationResult::Rejected};
+		}
+	}
+	return {IOLoginData::AuthenticationResult::Success, accountId, characterId};
+}
+
 } // namespace
 
 std::string IOLoginData::accountLimiterKey(std::string_view identifier)
@@ -149,29 +215,40 @@ IOLoginData::AuthenticationResult IOLoginData::loginserverAuthentication(std::st
 {
     Database& db = Database::getInstance();
 
-	const auto lookup = lookupUniqueAccountId(db, name);
-	if (lookup.outcome == UniqueAccountIdentifierLookup::Outcome::DatabaseError) {
-		return AuthenticationResult::DatabaseError;
-	}
-	if (lookup.outcome == UniqueAccountIdentifierLookup::Outcome::Ambiguous) {
-		return AuthenticationResult::Rejected;
-	}
-	if (lookup.outcome == UniqueAccountIdentifierLookup::Outcome::NotFound) {
-		return failedQueryAuthenticationResult(db);
+	const bool platformLogin = name.starts_with(platformLoginPrefix);
+	uint32_t resolvedAccountId;
+	if (platformLogin) {
+		const auto ticket = lookupPlatformTicket(db, name, password);
+		if (ticket.status != AuthenticationResult::Success) {
+			return ticket.status;
+		}
+		resolvedAccountId = ticket.engineAccountId;
+	} else {
+		const auto lookup = lookupUniqueAccountId(db, name);
+		if (lookup.outcome == UniqueAccountIdentifierLookup::Outcome::DatabaseError) {
+			return AuthenticationResult::DatabaseError;
+		}
+		if (lookup.outcome == UniqueAccountIdentifierLookup::Outcome::Ambiguous) {
+			return AuthenticationResult::Rejected;
+		}
+		if (lookup.outcome == UniqueAccountIdentifierLookup::Outcome::NotFound) {
+			return failedQueryAuthenticationResult(db);
+		}
+		resolvedAccountId = lookup.accountId;
 	}
 
-    if (lookup.accountId == 1 && !ConfigManager::getBoolean(ConfigManager::ACCOUNT_MANAGER)) {
+    if (resolvedAccountId == 1 && !ConfigManager::getBoolean(ConfigManager::ACCOUNT_MANAGER)) {
         return AuthenticationResult::Rejected;
     }
 
     DBResult_ptr result = db.storeQuery(fmt::format(
         "SELECT `id`, `name`, UNHEX(`password`) AS `password`, `secret`, `type`, `premium_ends_at`, `tibia_coins` FROM `accounts` WHERE `id` = {:d}",
-        lookup.accountId));
+        resolvedAccountId));
     if (!result) {
 		return failedQueryAuthenticationResult(db);
     }
 
-    if (transformToSHA1(password) != result->getString("password")) {
+    if (!platformLogin && transformToSHA1(password) != result->getString("password")) {
 		return AuthenticationResult::Rejected;
     }
 
@@ -208,18 +285,28 @@ IOLoginData::GameworldAuthenticationResult IOLoginData::gameworldAuthentication(
 
     Database& db = Database::getInstance();
 
-	const auto lookup = lookupUniqueAccountId(db, accountName);
-	if (lookup.outcome == UniqueAccountIdentifierLookup::Outcome::DatabaseError) {
-		return {AuthenticationResult::DatabaseError};
+	const bool platformLogin = accountName.starts_with(platformLoginPrefix);
+	PlatformTicket ticket;
+	uint32_t resolvedAccountId;
+	if (platformLogin) {
+		ticket = lookupPlatformTicket(db, accountName, password);
+		if (ticket.status != AuthenticationResult::Success) {
+			return {ticket.status};
+		}
+		resolvedAccountId = ticket.engineAccountId;
+	} else {
+		const auto lookup = lookupUniqueAccountId(db, accountName);
+		if (lookup.outcome == UniqueAccountIdentifierLookup::Outcome::DatabaseError) {
+			return {AuthenticationResult::DatabaseError};
+		}
+		if (lookup.outcome == UniqueAccountIdentifierLookup::Outcome::Ambiguous) {
+			return {AuthenticationResult::Rejected};
+		}
+		if (lookup.outcome == UniqueAccountIdentifierLookup::Outcome::NotFound) {
+			return {failedQueryAuthenticationResult(db)};
+		}
+		resolvedAccountId = lookup.accountId;
 	}
-	if (lookup.outcome == UniqueAccountIdentifierLookup::Outcome::Ambiguous) {
-		return {AuthenticationResult::Rejected};
-	}
-	if (lookup.outcome == UniqueAccountIdentifierLookup::Outcome::NotFound) {
-		return {failedQueryAuthenticationResult(db)};
-	}
-
-	const uint32_t resolvedAccountId = lookup.accountId;
 	if (resolvedAccountId == 1 && !ConfigManager::getBoolean(ConfigManager::ACCOUNT_MANAGER)) {
 		return {AuthenticationResult::Rejected};
 	}
@@ -243,7 +330,7 @@ IOLoginData::GameworldAuthenticationResult IOLoginData::gameworldAuthentication(
         }
 
         uint32_t fallbackAccountId = accountCheck->getNumber<uint32_t>("id");
-        if (transformToSHA1(password) != accountCheck->getString("password")) {
+        if (!platformLogin && transformToSHA1(password) != accountCheck->getString("password")) {
 			return {AuthenticationResult::Rejected};
         }
 
@@ -254,7 +341,7 @@ IOLoginData::GameworldAuthenticationResult IOLoginData::gameworldAuthentication(
 				return {failedQueryAuthenticationResult(db)};
             }
             uint32_t accountManagerId = accMgrRes->getNumber<uint32_t>("id");
-			return {AuthenticationResult::Success, fallbackAccountId, accountManagerId};
+			return completeGameworldAuthentication(db, fallbackAccountId, accountManagerId, ticket);
         }
 
         // The credentials are good but the requested character did not resolve: it
@@ -268,7 +355,7 @@ IOLoginData::GameworldAuthenticationResult IOLoginData::gameworldAuthentication(
         return {AuthenticationResult::Success, fallbackAccountId, 0};
     }
 
-    if (transformToSHA1(password) != result->getString("password")) {
+    if (!platformLogin && transformToSHA1(password) != result->getString("password")) {
 		return {AuthenticationResult::Rejected};
     }
 
@@ -285,10 +372,10 @@ IOLoginData::GameworldAuthenticationResult IOLoginData::gameworldAuthentication(
         }
         uint32_t accountManagerId = result->getNumber<uint32_t>("id");
         // Return the user's authenticated account id with the Account Manager character id
-        return {AuthenticationResult::Success, accountId, accountManagerId};
+        return completeGameworldAuthentication(db, accountId, accountManagerId, ticket);
     }
 
-	return {AuthenticationResult::Success, accountId, characterId};
+	return completeGameworldAuthentication(db, accountId, characterId, ticket);
 }
 
 uint32_t IOLoginData::getAccountIdByPlayerName(std::string_view playerName)
